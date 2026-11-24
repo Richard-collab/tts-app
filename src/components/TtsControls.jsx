@@ -1,6 +1,6 @@
 import React from 'react';
 import { Grid, FormControl, InputLabel, Select, MenuItem } from '@mui/material';
-import { voiceOptions, speedOptions, volumeOptions, pitchOptions } from '../constants/ttsConfig';
+import { voiceOptions as defaultVoiceOptions, speedOptions, volumeOptions, pitchOptions, sampleRateOptions } from '../constants/ttsConfig';
 
 /**
  * TtsControls Component
@@ -11,24 +11,30 @@ import { voiceOptions, speedOptions, volumeOptions, pitchOptions } from '../cons
  * @param {Object} props
  * @param {string} props.voice - Selected voice value
  * @param {function} props.setVoice - Setter for voice
+ * @param {Array<{value: string, label: string}>} [props.voiceOptions] - Available voice options
  * @param {string} props.speed - Selected speed value
  * @param {function} props.setSpeed - Setter for speed
  * @param {string} props.volume - Selected volume value
  * @param {function} props.setVolume - Setter for volume
  * @param {string} props.pitch - Selected pitch value
  * @param {function} props.setPitch - Setter for pitch
+ * @param {string} props.sampleRate - Selected sample rate value
+ * @param {function} props.setSampleRate - Setter for sample rate
  * @param {string} props.splitOption - Selected split option ('yes' or 'no')
  * @param {function} props.setSplitOption - Setter for split option
  */
 const TtsControls = ({
   voice,
   setVoice,
+  voiceOptions = defaultVoiceOptions,
   speed,
   setSpeed,
   volume,
   setVolume,
   pitch,
   setPitch,
+  sampleRate,
+  setSampleRate,
   splitOption,
   setSplitOption
 }) => {
@@ -65,6 +71,16 @@ const TtsControls = ({
           <InputLabel>音量控制</InputLabel>
           <Select value={volume} label="音量控制" onChange={(e) => setVolume(e.target.value)}>
             {volumeOptions.map(opt => (
+              <MenuItem key={opt.value} value={opt.value}>{opt.label}</MenuItem>
+            ))}
+          </Select>
+        </FormControl>
+      </Grid>
+      <Grid size={{ xs: 12, sm: 6, md: 4 }}>
+        <FormControl fullWidth size="small">
+          <InputLabel>采样率</InputLabel>
+          <Select value={sampleRate} label="采样率" onChange={(e) => setSampleRate(e.target.value)}>
+            {sampleRateOptions.map(opt => (
               <MenuItem key={opt.value} value={opt.value}>{opt.label}</MenuItem>
             ))}
           </Select>

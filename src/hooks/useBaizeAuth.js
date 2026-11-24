@@ -1,5 +1,5 @@
-import { useState, useCallback } from 'react';
-import { login } from '../utils/baizeApi';
+import { useState, useCallback, useEffect, useRef } from 'react';
+import { login, setAuthExpiredHandler } from '../utils/baizeApi';
 import { logAction, ActionTypes } from '../utils/logger';
 
 /**
@@ -27,8 +27,33 @@ export const useBaizeAuth = (setMessage) => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
 
+  // Debounce flag so a burst of 403s doesn't spam the message/toast
+  const authExpiredNotifiedRef = useRef(false);
+
   const handleLoginOpen = useCallback(() => setLoginOpen(true), []);
-  const handleLoginClose = useCallback(() => setLoginOpen(false), []);
+  const handleLoginClose = useCallback(() => {
+    setLoginOpen(false);
+    authExpiredNotifiedRef.current = false;
+  }, []);
+
+  // Register a global handler: when any Baize API call returns 403
+  // (token expired/invalid), clear the token and pop up the login dialog
+  // so the user can re-login and obtain a fresh token.
+  useEffect(() => {
+    const handler = () => {
+      if (authExpiredNotifiedRef.current) return;
+      authExpiredNotifiedRef.current = true;
+
+      setToken(null);
+      localStorage.removeItem('audioEditor_token');
+
+      logAction(ActionTypes.AUTH_LOGIN, { reason: 'token_expired_403' }, 'error');
+      setMessage({ text: '登录已过期(403),请重新登录', type: 'error' });
+      setLoginOpen(true);
+    };
+    setAuthExpiredHandler(handler);
+    return () => setAuthExpiredHandler(null);
+  }, [setMessage]);
 
   const handleLoginSubmit = useCallback(async () => {
     if (!username || !password) {

@@ -19,6 +19,10 @@ vi.mock('../../constants/ttsConfig', () => ({
   pitchOptions: [
     { value: '1.0', label: '1.0' },
   ],
+  sampleRateOptions: [
+    { value: '8000', label: '8000 Hz' },
+    { value: '16000', label: '16000 Hz' },
+  ],
 }));
 
 describe('TtsControls', () => {
@@ -31,6 +35,8 @@ describe('TtsControls', () => {
     setVolume: vi.fn(),
     pitch: '1.0',
     setPitch: vi.fn(),
+    sampleRate: '8000',
+    setSampleRate: vi.fn(),
     splitOption: 'no',
     setSplitOption: vi.fn(),
   };
@@ -41,6 +47,7 @@ describe('TtsControls', () => {
     expect(screen.getAllByText(/音色选择/).length).toBeGreaterThan(0);
     expect(screen.getAllByText(/语速调节/).length).toBeGreaterThan(0);
     expect(screen.getAllByText(/音量控制/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/采样率/).length).toBeGreaterThan(0);
     expect(screen.getAllByText(/音调控制/).length).toBeGreaterThan(0);
     expect(screen.getAllByText(/文本分割/).length).toBeGreaterThan(0);
   });

@@ -11,7 +11,8 @@ export function useWorkspacePersistence({
   setTargetScript,
   setTabValue,
   baizeDataRef,
-  excelDataRef
+  excelDataRef,
+  setMessage // 可选：传入后加载/清空工作区失败会通过弹窗提示
 }) {
   const [workspaceInfo, setWorkspaceInfo] = useState(null);
   const [isRestoring, setIsRestoring] = useState(true);
@@ -45,13 +46,15 @@ export function useWorkspacePersistence({
         }
       } catch (error) {
         console.error("Error loading workspace:", error);
+        // 工作区加载失败需要让用户知晓（可能是数据丢失风险）
+        if (setMessage) setMessage({ text: `恢复工作区失败: ${error.message || error}`, type: 'error' });
       } finally {
         isLoadedRef.current = true;
         setIsRestoring(false);
       }
     };
     load();
-  }, [setAudioGroups, setTextInput, setTargetScript, setTabValue]);
+  }, [setAudioGroups, setTextInput, setTargetScript, setTabValue, setMessage]);
 
   // Save workspace on changes (debounced)
   useEffect(() => {
@@ -100,8 +103,10 @@ export function useWorkspacePersistence({
 
     } catch (error) {
       console.error("Error clearing workspace:", error);
+      // 清空工作区失败也弹窗提示
+      if (setMessage) setMessage({ text: `清空工作区失败: ${error.message || error}`, type: 'error' });
     }
-  }, [setAudioGroups, setTextInput, setTargetScript, baizeDataRef, excelDataRef]);
+  }, [setAudioGroups, setTextInput, setTargetScript, baizeDataRef, excelDataRef, setMessage]);
 
   return {
     workspaceInfo,
