@@ -18,7 +18,7 @@ import LoginIcon from '@mui/icons-material/Login';
 import LogoutIcon from '@mui/icons-material/Logout';
 import CloudUploadIcon from '@mui/icons-material/CloudUpload';
 import ScienceIcon from '@mui/icons-material/Science';
-import HelpIcon from '@mui/icons-material/Help';
+import HistoryIcon from '@mui/icons-material/History';
 import DeleteIcon from '@mui/icons-material/Delete';
 import PlayArrowIcon from '@mui/icons-material/PlayArrow';
 import PersonIcon from '@mui/icons-material/Person';
@@ -46,9 +46,10 @@ import { fetchWithRetry } from '../utils/networkUtils';
 import { isQwenVoice, buildQwenSsml } from '../utils/ssmlUtils';
 import { findMatchedCorpus, processCorpusData } from '../utils/corpusUtils';
 import ParamDiffDialog from '../components/ParamDiffDialog';
+import ChangelogDialog from '../components/ChangelogDialog';
 import { pushSynthesisRecords, fetchLatestRecordsByScriptName } from '../utils/synthesisRecordApi';
 import { fetchSourceScript } from '../utils/sourceScriptApi';
-import { buildParamDiffs } from '../utils/paramCompareUtils';
+import { buildParamDiffs, buildVoiceConsistencyDiffs } from '../utils/paramCompareUtils';
 import '../App.css';
 
 // Concurrency helper
@@ -99,7 +100,8 @@ function TtsEditor() {
   // 话术状态筛选：默认全选六个状态，按所选状态向白泽拉取话术列表
   const [scriptStatusFilter, setScriptStatusFilter] = useState(ALL_SCRIPT_STATUSES);
   const [isUploading, setIsUploading] = useState(false);
-  const [helpDialogOpen, setHelpDialogOpen] = useState(false);
+  // 更新日志弹窗（右下角历史按钮入口）
+  const [changelogOpen, setChangelogOpen] = useState(false);
   const [anchorElUser, setAnchorElUser] = useState(null);
   const [isProgressExpanded, setIsProgressExpanded] = useState(true);
 
@@ -131,6 +133,13 @@ function TtsEditor() {
   // 源话术合成参数差异提示弹窗状态
   const [paramDiffDialogOpen, setParamDiffDialogOpen] = useState(false);
   const [paramDiffs, setParamDiffs] = useState([]);
+  // 弹窗文案上下文：源话术参数差异 / 音色一致性 两种提醒共用同一个弹窗组件
+  const [paramDiffContext, setParamDiffContext] = useState({
+    title: '合成参数差异提示',
+    message: '检测到以下语料和源话术的合成参数存在差异，请注意甄别，无误后再上传。',
+    sourceLabel: '源话术合成参数',
+    currentLabel: '本次合成参数'
+  });
   // 差异弹窗确认/取消后待执行的动作：{ onConfirm: 继续上传, onCancel: 清理上传中标记 }
   const pendingUploadActionRef = useRef(null);
 
@@ -488,12 +497,46 @@ function TtsEditor() {
           const sourceRecords = await fetchLatestRecordsByScriptName(sourceScript.scriptName);
           const diffs = buildParamDiffs(groupsToCheck, sourceRecords);
           if (diffs.length === 0) return true;
+          setParamDiffContext({
+              title: '合成参数差异提示',
+              message: '检测到以下语料和源话术的合成参数存在差异，请注意甄别，无误后再上传。',
+              sourceLabel: '源话术合成参数',
+              currentLabel: '本次合成参数'
+          });
           setParamDiffs(diffs);
           pendingUploadActionRef.current = { onConfirm, onCancel };
           setParamDiffDialogOpen(true);
           return false;
       } catch (e) {
           console.warn('源话术合成参数比对失败，跳过校验:', e);
+          return true;
+      }
+  }, []);
+
+  // 上传前检查同一话术的音色一致性：
+  // 基准音色优先取该话术「上传日志」中出现最多的音色；无历史日志时取本批次中出现最多的音色。
+  // 本次待上传语料的音色与基准不同则弹窗提醒。出错一律放行，不阻塞上传。
+  const checkVoiceConsistencyBeforeUpload = useCallback(async (activeScript, groupsToCheck, onConfirm, onCancel) => {
+      try {
+          if (!activeScript) return true;
+          // 该话术自身的历史上传日志（按语料取最新一条）
+          const ownRecords = await fetchLatestRecordsByScriptName(activeScript.scriptName);
+          const { diffs, baseFromHistory } = buildVoiceConsistencyDiffs(groupsToCheck, ownRecords);
+          if (diffs.length === 0) return true;
+          setParamDiffContext({
+              title: '音色一致性提示',
+              message: baseFromHistory
+                  ? '检测到本次上传的音色与该话术上传日志中的音色不同，请注意甄别，无误后再上传。'
+                  : '检测到本批次语料的音色不一致（存在多种音色），请注意甄别，无误后再上传。',
+              sourceLabel: baseFromHistory ? '上传日志中的音色' : '本批次多数语料的音色',
+              currentLabel: '本次音色'
+          });
+          setParamDiffs(diffs);
+          pendingUploadActionRef.current = { onConfirm, onCancel };
+          setParamDiffDialogOpen(true);
+          return false;
+      } catch (e) {
+          console.warn('音色一致性检查失败，跳过校验:', e);
           return true;
       }
   }, []);
@@ -515,7 +558,7 @@ function TtsEditor() {
   };
 
   // Core Logic for Single Upload (Extracted)
-  const executeSingleUpload = useCallback(async (groupIndex, activeScript, activeCorpusList, { skipParamCheck = false } = {}) => {
+  const executeSingleUpload = useCallback(async (groupIndex, activeScript, activeCorpusList, { skipParamCheck = false, skipVoiceCheck = false } = {}) => {
       const group = audioGroups[groupIndex];
       if (!group) {
           setUploadingGroupIndices(prev => {
@@ -526,17 +569,31 @@ function TtsEditor() {
           return;
       }
 
-      // 上传前与源话术比对合成参数；有差异时弹窗，用户确认后带 skipParamCheck 重新进入本函数
+      const clearUploadingFlag = () => setUploadingGroupIndices(prev => {
+          const newSet = new Set(prev);
+          newSet.delete(groupIndex);
+          return newSet;
+      });
+
+      // 第一道检查：同一话术音色一致性（与上传日志/本批次多数音色比对）；
+      // 确认后带 skipVoiceCheck 重新进入，继续走源话术参数比对
+      if (!skipVoiceCheck) {
+          const shouldProceed = await checkVoiceConsistencyBeforeUpload(
+              activeScript,
+              [group],
+              () => executeSingleUpload(groupIndex, activeScript, activeCorpusList, { skipVoiceCheck: true }),
+              clearUploadingFlag
+          );
+          if (!shouldProceed) return;
+      }
+
+      // 第二道检查：上传前与源话术比对合成参数；有差异时弹窗，用户确认后带两个 skip 重新进入本函数
       if (!skipParamCheck) {
           const shouldProceed = await checkParamDiffBeforeUpload(
               activeScript,
               [group],
-              () => executeSingleUpload(groupIndex, activeScript, activeCorpusList, { skipParamCheck: true }),
-              () => setUploadingGroupIndices(prev => {
-                  const newSet = new Set(prev);
-                  newSet.delete(groupIndex);
-                  return newSet;
-              })
+              () => executeSingleUpload(groupIndex, activeScript, activeCorpusList, { skipParamCheck: true, skipVoiceCheck: true }),
+              clearUploadingFlag
           );
           if (!shouldProceed) return;
       }
@@ -700,7 +757,7 @@ function TtsEditor() {
               console.error("Lock failed", e);
           }
       }
-  }, [audioGroups, token, syncTextEnabled, checkParamDiffBeforeUpload]);
+  }, [audioGroups, token, syncTextEnabled, checkParamDiffBeforeUpload, checkVoiceConsistencyBeforeUpload]);
 
   // Single Group Upload Handler (UI Entry Point)
   const handleSingleGroupUpload = useCallback(async (groupIndex) => {
@@ -781,7 +838,7 @@ function TtsEditor() {
   };
 
   // Core Batch Upload Logic (separated from UI handler)
-  const executeBatchUpload = async (activeScript, activeCorpusList, { skipParamCheck = false } = {}) => {
+  const executeBatchUpload = async (activeScript, activeCorpusList, { skipParamCheck = false, skipVoiceCheck = false } = {}) => {
     let successCount = 0;
     let failCount = 0;
     let lockedErrorOccurred = false;
@@ -810,12 +867,24 @@ function TtsEditor() {
          return;
     }
 
-    // 上传前与源话术比对合成参数；有差异时弹窗，用户确认后带 skipParamCheck 重新进入本函数
+    // 第一道检查：同一话术音色一致性（与上传日志/本批次多数音色比对）；
+    // 确认后带 skipVoiceCheck 重新进入，继续走源话术参数比对
+    if (!skipVoiceCheck) {
+        const shouldProceed = await checkVoiceConsistencyBeforeUpload(
+            activeScript,
+            groupsToUpload.map(item => item.group),
+            () => executeBatchUpload(activeScript, activeCorpusList, { skipVoiceCheck: true }),
+            null // 批量上传此时尚未标记任何状态，取消无需清理
+        );
+        if (!shouldProceed) return;
+    }
+
+    // 第二道检查：上传前与源话术比对合成参数；有差异时弹窗，用户确认后带两个 skip 重新进入本函数
     if (!skipParamCheck) {
         const shouldProceed = await checkParamDiffBeforeUpload(
             activeScript,
             groupsToUpload.map(item => item.group),
-            () => executeBatchUpload(activeScript, activeCorpusList, { skipParamCheck: true }),
+            () => executeBatchUpload(activeScript, activeCorpusList, { skipParamCheck: true, skipVoiceCheck: true }),
             null // 批量上传此时尚未标记任何状态，取消无需清理
         );
         if (!shouldProceed) return;
@@ -2128,11 +2197,11 @@ function TtsEditor() {
               </Paper>
             {/* </Grid> */}
 
-             {/* Help FAB */}
+             {/* 更新日志 FAB（原问号帮助按钮替换为更新日志入口） */}
              <Fab
                 color="info"
-                aria-label="help"
-                onClick={() => setHelpDialogOpen(true)}
+                aria-label="changelog"
+                onClick={() => setChangelogOpen(true)}
                 sx={{
                     position: 'fixed',
                     bottom: showProgress ? 300 : 200,
@@ -2147,7 +2216,7 @@ function TtsEditor() {
                     }
                 }}
              >
-                <HelpIcon />
+                <HistoryIcon />
              </Fab>
 
              {/* Test Data FAB */}
@@ -2437,12 +2506,16 @@ function TtsEditor() {
             </DialogActions>
           </Dialog>
 
-          {/* 源话术合成参数差异提示弹窗 */}
+          {/* 上传前提醒弹窗（源话术参数差异 / 音色一致性 共用） */}
           <ParamDiffDialog
             open={paramDiffDialogOpen}
             diffs={paramDiffs}
             onConfirm={handleParamDiffConfirm}
             onCancel={handleParamDiffCancel}
+            title={paramDiffContext.title}
+            message={paramDiffContext.message}
+            sourceLabel={paramDiffContext.sourceLabel}
+            currentLabel={paramDiffContext.currentLabel}
           />
 
           {/* Corpus Selection Dialog */}
@@ -2454,62 +2527,8 @@ function TtsEditor() {
             scriptName={tempScript?.scriptName}
           />
 
-          {/* Help Dialog */}
-          <Dialog open={helpDialogOpen} onClose={() => setHelpDialogOpen(false)}>
-            <DialogTitle>功能说明</DialogTitle>
-            <DialogContent>
-                <List>
-                    <ListItem>
-                        <ListItemIcon>
-                            <CloudUploadIcon color="success" />
-                        </ListItemIcon>
-                        <ListItemText
-                            primary="上传音频 (绿色)"
-                            secondary="将合成的音频合并并上传到白泽系统，同时更新话术文本。"
-                        />
-                    </ListItem>
-                    <ListItem>
-                        <ListItemIcon>
-                            <DeleteIcon color="warning" />
-                        </ListItemIcon>
-                        <ListItemText
-                            primary="删除音频组 (黄色)"
-                            secondary="从编辑器中移除当前语料组及其所有片段。"
-                        />
-                    </ListItem>
-                    <ListItem>
-                        <ListItemIcon>
-                            <PlayArrowIcon color="primary" />
-                        </ListItemIcon>
-                        <ListItemText
-                            primary="播放完整音频"
-                            secondary="按顺序播放当前语料组的所有音频片段。"
-                        />
-                    </ListItem>
-                    <ListItem>
-                        <ListItemIcon>
-                            <DownloadIcon color="secondary" />
-                        </ListItemIcon>
-                        <ListItemText
-                            primary="下载完整音频"
-                            secondary="将当前语料组的所有片段合并为一个WAV文件并下载。"
-                        />
-                    </ListItem>
-                    <ListItem>
-                        <ListItemIcon>
-                            <ScienceIcon color="primary" />
-                        </ListItemIcon>
-                        <ListItemText
-                            primary="添加测试数据"
-                            secondary="生成模拟的语料和音频数据，用于测试界面功能。"
-                        />
-                    </ListItem>
-                </List>
-            </DialogContent>
-            <DialogActions>
-                <Button onClick={() => setHelpDialogOpen(false)} autoFocus>关闭</Button>
-            </DialogActions>
-          </Dialog>
+          {/* 更新日志弹窗 */}
+          <ChangelogDialog open={changelogOpen} onClose={() => setChangelogOpen(false)} />
 
           {/* Update Notification Dialog */}
           <UpdateNotificationDialog

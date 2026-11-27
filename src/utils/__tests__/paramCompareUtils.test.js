@@ -1,7 +1,7 @@
 // src/utils/__tests__/paramCompareUtils.test.js
 // 合成参数比对工具的单元测试
 import { describe, it, expect } from 'vitest';
-import { compareSynthParams, buildParamDiffs, SYNTH_PARAM_FIELDS } from '../paramCompareUtils';
+import { compareSynthParams, buildParamDiffs, buildVoiceConsistencyDiffs, SYNTH_PARAM_FIELDS } from '../paramCompareUtils';
 
 // 构造一条源话术日志记录（字段为日志表的 snake_case）
 const makeSourceRecord = (overrides = {}) => ({
@@ -94,5 +94,54 @@ describe('buildParamDiffs', () => {
   it('源话术无任何日志记录时返回空', () => {
     const groups = [{ index: '开场白', synthParams: makeCurrentParams({ speed: '1.3' }) }];
     expect(buildParamDiffs(groups, new Map())).toEqual([]);
+  });
+});
+
+describe('buildVoiceConsistencyDiffs', () => {
+  // 构造带指定音色的音频组
+  const groupWithVoice = (index, voice) => ({ index, synthParams: makeCurrentParams({ voice }) });
+  // 构造该话术的历史日志 Map（只需 voice 字段参与基准计算）
+  const historyMap = (voices) => new Map(voices.map((v, i) => [`语料${i}`, { voice: v }]));
+
+  it('有历史日志时以日志中的多数音色为基准，检出不同的语料', () => {
+    const groups = [groupWithVoice('开场白', '音色A'), groupWithVoice('问答1', '音色B')];
+    const { diffs, baseVoice, baseFromHistory } = buildVoiceConsistencyDiffs(
+      groups, historyMap(['音色A', '音色A', '音色A'])
+    );
+    expect(baseVoice).toBe('音色A');
+    expect(baseFromHistory).toBe(true);
+    expect(diffs).toHaveLength(1);
+    expect(diffs[0].corpusName).toBe('问答1');
+    expect(diffs[0].diffs[0]).toEqual({ field: 'voice', label: '音色', sourceValue: '音色A', currentValue: '音色B' });
+  });
+
+  it('无历史日志时以本批次多数音色为基准（批次内混用场景）', () => {
+    const groups = [
+      groupWithVoice('开场白', '音色A'),
+      groupWithVoice('问答1', '音色A'),
+      groupWithVoice('引导加微1', '音色B')
+    ];
+    const { diffs, baseVoice, baseFromHistory } = buildVoiceConsistencyDiffs(groups, new Map());
+    expect(baseVoice).toBe('音色A');
+    expect(baseFromHistory).toBe(false);
+    expect(diffs).toHaveLength(1);
+    expect(diffs[0].corpusName).toBe('引导加微1');
+  });
+
+  it('全部一致时无差异', () => {
+    const groups = [groupWithVoice('开场白', '音色A'), groupWithVoice('问答1', '音色A')];
+    expect(buildVoiceConsistencyDiffs(groups, historyMap(['音色A'])).diffs).toEqual([]);
+  });
+
+  it('本次音色与历史日志音色不同时逐条检出（即使批次内统一）', () => {
+    const groups = [groupWithVoice('开场白', '音色B'), groupWithVoice('问答1', '音色B')];
+    const { diffs, baseFromHistory } = buildVoiceConsistencyDiffs(groups, historyMap(['音色A', '音色A']));
+    expect(baseFromHistory).toBe(true);
+    expect(diffs).toHaveLength(2);
+  });
+
+  it('无 synthParams 的组不参与；空输入返回空', () => {
+    expect(buildVoiceConsistencyDiffs([{ index: 'x' }], null).diffs).toEqual([]);
+    expect(buildVoiceConsistencyDiffs([], null).diffs).toEqual([]);
   });
 });
