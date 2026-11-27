@@ -14,6 +14,13 @@ export const QWEN_VOICE_MARK = '千问';
 
 export const isQwenVoice = (voice) => !!voice && voice.includes(QWEN_VOICE_MARK);
 
+/** 火山系音色标记：火山引擎官方音色与豆包音色共用同一套停顿标签格式 */
+export const VOLCANO_VOICE_MARKS = ['火山', '豆包'];
+
+/** 判断是否为火山系音色（含火山、豆包），用于停顿标签格式与插入按钮的适配 */
+export const isVolcanoVoice = (voice) =>
+  !!voice && VOLCANO_VOICE_MARKS.some((mark) => voice.includes(mark));
+
 /** Escape the five XML special characters. */
 export const escapeXml = (str) =>
   String(str)

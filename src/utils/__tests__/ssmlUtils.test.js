@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   isQwenVoice,
+  isVolcanoVoice,
   escapeXml,
   mapVolumeToSsml,
   mapPitchToSsml,
@@ -19,6 +20,22 @@ describe('isQwenVoice', () => {
     expect(isQwenVoice('LAX音色-阿里')).toBe(false);
     expect(isQwenVoice('')).toBe(false);
     expect(isQwenVoice(undefined)).toBe(false);
+  });
+});
+
+describe('isVolcanoVoice', () => {
+  it('matches voices containing 火山 or 豆包', () => {
+    // 火山官方音色与豆包音色共用同一套停顿标签格式
+    expect(isVolcanoVoice('YD音色1-火山')).toBe(true);
+    expect(isVolcanoVoice('清甜桃桃-豆包')).toBe(true);
+    expect(isVolcanoVoice('豆包')).toBe(true);
+  });
+
+  it('rejects other voices and empty values', () => {
+    expect(isVolcanoVoice('YD音色1-MinMax')).toBe(false);
+    expect(isVolcanoVoice('Qwen音色-千问')).toBe(false);
+    expect(isVolcanoVoice('')).toBe(false);
+    expect(isVolcanoVoice(undefined)).toBe(false);
   });
 });
 

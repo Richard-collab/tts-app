@@ -45,6 +45,10 @@ import { parseExcelFile, parseTSVContent } from '../utils/fileParser';
 import { fetchWithRetry } from '../utils/networkUtils';
 import { isQwenVoice, buildQwenSsml } from '../utils/ssmlUtils';
 import { findMatchedCorpus, processCorpusData } from '../utils/corpusUtils';
+import ParamDiffDialog from '../components/ParamDiffDialog';
+import { pushSynthesisRecords, fetchLatestRecordsByScriptName } from '../utils/synthesisRecordApi';
+import { fetchSourceScript } from '../utils/sourceScriptApi';
+import { buildParamDiffs } from '../utils/paramCompareUtils';
 import '../App.css';
 
 // Concurrency helper
@@ -123,6 +127,12 @@ function TtsEditor() {
   // Result Dialog State
   const [resultDialogOpen, setResultDialogOpen] = useState(false);
   const [resultDialogMessage, setResultDialogMessage] = useState('');
+
+  // 源话术合成参数差异提示弹窗状态
+  const [paramDiffDialogOpen, setParamDiffDialogOpen] = useState(false);
+  const [paramDiffs, setParamDiffs] = useState([]);
+  // 差异弹窗确认/取消后待执行的动作：{ onConfirm: 继续上传, onCancel: 清理上传中标记 }
+  const pendingUploadActionRef = useRef(null);
 
   // Progress state
   const [isGenerating, setIsGenerating] = useState(false);
@@ -464,8 +474,48 @@ function TtsEditor() {
       setMessage({ text: `话术已加载 ${selectedItems.length} 条 (含音频预览)`, type: 'success' });
   };
 
+  // 上传前与源话术比对合成参数：
+  // 返回 true 表示直接继续上传；返回 false 表示已弹出差异提示，等待用户在弹窗中确认/取消
+  // （确认后执行 onConfirm 继续上传，取消执行 onCancel 清理状态）。
+  // 放行条件：无目标话术 / 话术无源话术（含接口未就绪）/ 源话术未被日志记录 / 无参数差异；
+  // 校验过程出错一律放行，不阻塞上传。
+  const checkParamDiffBeforeUpload = useCallback(async (activeScript, groupsToCheck, onConfirm, onCancel) => {
+      try {
+          if (!activeScript) return true;
+          // 溯源表只记录话术名称，按名称查源话术、再按名称查源话术的合成参数日志
+          const sourceScript = await fetchSourceScript(activeScript.scriptName);
+          if (!sourceScript) return true;
+          const sourceRecords = await fetchLatestRecordsByScriptName(sourceScript.scriptName);
+          const diffs = buildParamDiffs(groupsToCheck, sourceRecords);
+          if (diffs.length === 0) return true;
+          setParamDiffs(diffs);
+          pendingUploadActionRef.current = { onConfirm, onCancel };
+          setParamDiffDialogOpen(true);
+          return false;
+      } catch (e) {
+          console.warn('源话术合成参数比对失败，跳过校验:', e);
+          return true;
+      }
+  }, []);
+
+  // 差异弹窗「无误，继续上传」：执行暂存的继续动作
+  const handleParamDiffConfirm = () => {
+      setParamDiffDialogOpen(false);
+      const action = pendingUploadActionRef.current;
+      pendingUploadActionRef.current = null;
+      if (action?.onConfirm) action.onConfirm();
+  };
+
+  // 差异弹窗「取消」：执行暂存的取消动作（如清理上传中标记）
+  const handleParamDiffCancel = () => {
+      setParamDiffDialogOpen(false);
+      const action = pendingUploadActionRef.current;
+      pendingUploadActionRef.current = null;
+      if (action?.onCancel) action.onCancel();
+  };
+
   // Core Logic for Single Upload (Extracted)
-  const executeSingleUpload = useCallback(async (groupIndex, activeScript, activeCorpusList) => {
+  const executeSingleUpload = useCallback(async (groupIndex, activeScript, activeCorpusList, { skipParamCheck = false } = {}) => {
       const group = audioGroups[groupIndex];
       if (!group) {
           setUploadingGroupIndices(prev => {
@@ -474,6 +524,21 @@ function TtsEditor() {
               return newSet;
           });
           return;
+      }
+
+      // 上传前与源话术比对合成参数；有差异时弹窗，用户确认后带 skipParamCheck 重新进入本函数
+      if (!skipParamCheck) {
+          const shouldProceed = await checkParamDiffBeforeUpload(
+              activeScript,
+              [group],
+              () => executeSingleUpload(groupIndex, activeScript, activeCorpusList, { skipParamCheck: true }),
+              () => setUploadingGroupIndices(prev => {
+                  const newSet = new Set(prev);
+                  newSet.delete(groupIndex);
+                  return newSet;
+              })
+          );
+          if (!shouldProceed) return;
       }
 
       // Find matching corpus in target script
@@ -598,6 +663,16 @@ function TtsEditor() {
                   targets: targets.length
               }, 'success');
 
+              // 上传成功后记录合成参数日志（仅记录通过合成接口合成的语料，即有参数快照的组）
+              if (group.synthParams) {
+                  pushSynthesisRecords([{
+                      scriptId: activeScript.id,
+                      scriptName: activeScript.scriptName,
+                      corpusName: group.index,
+                      params: group.synthParams
+                  }]);
+              }
+
               setMessage({ text: `上传成功: ${group.index} (同步 ${targets.length} 个目标)`, type: 'success' });
           } else {
               const msg = locked ? '部分或全部语料被锁定' : '上传存在失败';
@@ -625,7 +700,7 @@ function TtsEditor() {
               console.error("Lock failed", e);
           }
       }
-  }, [audioGroups, token, syncTextEnabled]);
+  }, [audioGroups, token, syncTextEnabled, checkParamDiffBeforeUpload]);
 
   // Single Group Upload Handler (UI Entry Point)
   const handleSingleGroupUpload = useCallback(async (groupIndex) => {
@@ -706,10 +781,12 @@ function TtsEditor() {
   };
 
   // Core Batch Upload Logic (separated from UI handler)
-  const executeBatchUpload = async (activeScript, activeCorpusList) => {
+  const executeBatchUpload = async (activeScript, activeCorpusList, { skipParamCheck = false } = {}) => {
     let successCount = 0;
     let failCount = 0;
     let lockedErrorOccurred = false;
+    // 收集本次批量上传成功的语料合成参数记录，循环结束后一次性写入日志接口
+    const synthesisLogRecords = [];
 
     const groupsToUpload = [];
     const skippedGroups = [];
@@ -731,6 +808,17 @@ function TtsEditor() {
     if (groupsToUpload.length === 0) {
          setMessage({ text: '没有与目标话术匹配的语料可上传 (请检查语料名称)', type: 'error' });
          return;
+    }
+
+    // 上传前与源话术比对合成参数；有差异时弹窗，用户确认后带 skipParamCheck 重新进入本函数
+    if (!skipParamCheck) {
+        const shouldProceed = await checkParamDiffBeforeUpload(
+            activeScript,
+            groupsToUpload.map(item => item.group),
+            () => executeBatchUpload(activeScript, activeCorpusList, { skipParamCheck: true }),
+            null // 批量上传此时尚未标记任何状态，取消无需清理
+        );
+        if (!shouldProceed) return;
     }
 
     if (skippedGroups.length > 0) {
@@ -845,10 +933,22 @@ function TtsEditor() {
                     });
                 });
                 successCount++; // Count group success
+                // 仅记录通过合成接口合成的语料（有参数快照的组）
+                if (group.synthParams) {
+                    synthesisLogRecords.push({
+                        scriptId: activeScript.id,
+                        scriptName: activeScript.scriptName,
+                        corpusName: group.index,
+                        params: group.synthParams
+                    });
+                }
             } else {
                 failCount++;
             }
         }
+
+        // 批量上传完成后，一次性追加所有成功语料的合成参数日志（fire-and-forget）
+        pushSynthesisRecords(synthesisLogRecords);
 
         if (lockedErrorOccurred) {
             setResultDialogOpen(true);
@@ -1086,6 +1186,8 @@ function TtsEditor() {
              baizeData: item.baizeData, // Preserve Baize metadata if present
              checked: true,
              isUploaded: false,
+             // 本次合成参数快照：上传时写入日志接口、与源话术比对
+             synthParams: { voice, speed, volume, pitch, sampleRate },
              segments: segments.map(segText => ({
                text: segText,
                loading: true, // Mark as loading
@@ -1171,7 +1273,9 @@ function TtsEditor() {
               segments: [],
               baizeData: item.baizeData, // Preserve Baize metadata if present
               checked: true, // Default to checked
-              isUploaded: false // Track upload status
+              isUploaded: false, // Track upload status
+              // 本次合成参数快照：上传时写入日志接口、与源话术比对
+              synthParams: { voice, speed, volume, pitch, sampleRate }
             };
 
             for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex++) {
@@ -1456,6 +1560,10 @@ function TtsEditor() {
         error: undefined,
         played: false
       });
+      // 重新合成后同步刷新该组的合成参数快照为当前全局参数
+      setAudioGroups(prev => prev.map((g, idx) =>
+        idx === groupIndex ? { ...g, synthParams: { voice, speed, volume, pitch, sampleRate } } : g
+      ));
       logAction(ActionTypes.REGENERATE_SEGMENT, { groupIndex, segmentIndex }, 'success');
       setMessage({ text: '音频片段重新生成成功！', type: 'success' });
     } catch (error) {
@@ -2328,6 +2436,14 @@ function TtsEditor() {
                 <Button onClick={() => setResultDialogOpen(false)} autoFocus>确定</Button>
             </DialogActions>
           </Dialog>
+
+          {/* 源话术合成参数差异提示弹窗 */}
+          <ParamDiffDialog
+            open={paramDiffDialogOpen}
+            diffs={paramDiffs}
+            onConfirm={handleParamDiffConfirm}
+            onCancel={handleParamDiffCancel}
+          />
 
           {/* Corpus Selection Dialog */}
           <CorpusSelectionDialog

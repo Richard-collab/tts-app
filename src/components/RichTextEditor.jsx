@@ -1,6 +1,7 @@
 import React, { useRef, useEffect, useState, useImperativeHandle, forwardRef } from 'react';
 import { Popover, Box, TextField, Button } from '@mui/material';
 import AccessTimeIcon from '@mui/icons-material/AccessTime';
+import { isVolcanoVoice } from '../utils/ssmlUtils';
 
 const RichTextEditor = forwardRef(({ value, onChange, onBlur, onFocus, voice, onAutoSave, onPasteImageRejected }, ref) => {
   const editorRef = useRef(null);
@@ -23,6 +24,11 @@ const RichTextEditor = forwardRef(({ value, onChange, onBlur, onFocus, voice, on
       .replace(/&lt;break time="(\d+)ms"\/?&gt;/g, (match, ms) => {
         const sec = (parseInt(ms) / 1000).toFixed(1);
         return `<span class="pause-pill" contenteditable="false" data-duration="${sec}"> 停顿 ${sec}s</span>`;
+      })
+      // 还原火山/豆包格式的停顿标签（秒单位、非自闭合），否则重新载入时会显示为原始文本
+      .replace(/&lt;break time="([\d.]+)s"&gt;&lt;\/break&gt;/g, (match, sec) => {
+        const duration = parseFloat(sec).toFixed(1);
+        return `<span class="pause-pill" contenteditable="false" data-duration="${duration}"> 停顿 ${duration}s</span>`;
       })
       .replace(/&lt;#([\d.]+)#&gt;/g, (match, sec) => {
         const duration = parseFloat(sec).toFixed(1);
@@ -55,7 +61,8 @@ const RichTextEditor = forwardRef(({ value, onChange, onBlur, onFocus, voice, on
             // Qwen SSML break tag (same format as Aliyun SSML)
             const ms = Math.round(duration * 1000);
             text += `<break time="${ms}ms"/>`;
-          } else if (voice && voice.includes('火山')) {
+          } else if (isVolcanoVoice(voice)) {
+            // 火山/豆包音色：秒单位、非自闭合的 break 标签
             text += `<break time="${duration}s"></break>`;
           } else {
              // Fallback default
