@@ -134,11 +134,14 @@ function TtsEditor() {
   const [paramDiffDialogOpen, setParamDiffDialogOpen] = useState(false);
   const [paramDiffs, setParamDiffs] = useState([]);
   // 弹窗文案上下文：源话术参数差异 / 音色一致性 两种提醒共用同一个弹窗组件
+  // logPrefix 用于确认/取消时拼接日志动作名（如 VOICE_CONSISTENCY_CONFIRM），logDetails 为随日志上报的明细
   const [paramDiffContext, setParamDiffContext] = useState({
     title: '合成参数差异提示',
     message: '检测到以下语料和源话术的合成参数存在差异，请注意甄别，无误后再上传。',
     sourceLabel: '源话术合成参数',
-    currentLabel: '本次合成参数'
+    currentLabel: '本次合成参数',
+    logPrefix: 'PARAM_DIFF',
+    logDetails: {}
   });
   // 差异弹窗确认/取消后待执行的动作：{ onConfirm: 继续上传, onCancel: 清理上传中标记 }
   const pendingUploadActionRef = useRef(null);
@@ -497,12 +500,24 @@ function TtsEditor() {
           const sourceRecords = await fetchLatestRecordsByScriptName(sourceScript.scriptName);
           const diffs = buildParamDiffs(groupsToCheck, sourceRecords);
           if (diffs.length === 0) return true;
+          // 随日志上报的明细：目标话术、源话术、差异语料数及逐项差异
+          const logDetails = {
+              scriptId: activeScript.id,
+              scriptName: activeScript.scriptName,
+              sourceScriptName: sourceScript.scriptName,
+              diffCount: diffs.length,
+              diffs
+          };
           setParamDiffContext({
               title: '合成参数差异提示',
               message: '检测到以下语料和源话术的合成参数存在差异，请注意甄别，无误后再上传。',
               sourceLabel: '源话术合成参数',
-              currentLabel: '本次合成参数'
+              currentLabel: '本次合成参数',
+              logPrefix: 'PARAM_DIFF',
+              logDetails
           });
+          // 上报「源话术参数差异」提醒触发日志，便于追溯谁被提醒过
+          logAction(ActionTypes.PARAM_DIFF_WARN, logDetails, 'warning');
           setParamDiffs(diffs);
           pendingUploadActionRef.current = { onConfirm, onCancel };
           setParamDiffDialogOpen(true);
@@ -521,16 +536,29 @@ function TtsEditor() {
           if (!activeScript) return true;
           // 该话术自身的历史上传日志（按语料取最新一条）
           const ownRecords = await fetchLatestRecordsByScriptName(activeScript.scriptName);
-          const { diffs, baseFromHistory } = buildVoiceConsistencyDiffs(groupsToCheck, ownRecords);
+          const { diffs, baseVoice, baseFromHistory } = buildVoiceConsistencyDiffs(groupsToCheck, ownRecords);
           if (diffs.length === 0) return true;
+          // 随日志上报的明细：目标话术、基准音色及其来源（上传日志/本批次）、差异语料数及逐项差异
+          const logDetails = {
+              scriptId: activeScript.id,
+              scriptName: activeScript.scriptName,
+              baseVoice,
+              baseFromHistory,
+              diffCount: diffs.length,
+              diffs
+          };
           setParamDiffContext({
               title: '音色一致性提示',
               message: baseFromHistory
                   ? '检测到本次上传的音色与该话术上传日志中的音色不同，请注意甄别，无误后再上传。'
                   : '检测到本批次语料的音色不一致（存在多种音色），请注意甄别，无误后再上传。',
               sourceLabel: baseFromHistory ? '上传日志中的音色' : '本批次多数语料的音色',
-              currentLabel: '本次音色'
+              currentLabel: '本次音色',
+              logPrefix: 'VOICE_CONSISTENCY',
+              logDetails
           });
+          // 上报「音色一致性」提醒触发日志，便于追溯谁被提醒过
+          logAction(ActionTypes.VOICE_CONSISTENCY_WARN, logDetails, 'warning');
           setParamDiffs(diffs);
           pendingUploadActionRef.current = { onConfirm, onCancel };
           setParamDiffDialogOpen(true);
@@ -544,6 +572,10 @@ function TtsEditor() {
   // 差异弹窗「无误，继续上传」：执行暂存的继续动作
   const handleParamDiffConfirm = () => {
       setParamDiffDialogOpen(false);
+      // 上报用户在提醒弹窗中选择了「继续上传」（音色一致性 / 参数差异 按 logPrefix 区分）
+      if (paramDiffContext?.logPrefix) {
+          logAction(ActionTypes[`${paramDiffContext.logPrefix}_CONFIRM`], paramDiffContext.logDetails || {}, 'info');
+      }
       const action = pendingUploadActionRef.current;
       pendingUploadActionRef.current = null;
       if (action?.onConfirm) action.onConfirm();
@@ -552,6 +584,10 @@ function TtsEditor() {
   // 差异弹窗「取消」：执行暂存的取消动作（如清理上传中标记）
   const handleParamDiffCancel = () => {
       setParamDiffDialogOpen(false);
+      // 上报用户在提醒弹窗中选择了「取消上传」
+      if (paramDiffContext?.logPrefix) {
+          logAction(ActionTypes[`${paramDiffContext.logPrefix}_CANCEL`], paramDiffContext.logDetails || {}, 'info');
+      }
       const action = pendingUploadActionRef.current;
       pendingUploadActionRef.current = null;
       if (action?.onCancel) action.onCancel();
