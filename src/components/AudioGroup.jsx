@@ -95,6 +95,8 @@ function AudioGroup({
         await playSegmentUrl(url);
       } catch (err) {
         console.error(err);
+        // 播放失败不再静默，统一弹窗提示
+        setMessage({ text: `播放音频失败: ${err?.message || err}`, type: 'error' });
       }
     }
 
@@ -146,8 +148,9 @@ function AudioGroup({
     try {
         await onUploadGroup(groupIndex);
     } catch (error) {
-        // Error handling should be done in parent mostly, but we catch here just in case
+        // 父组件通常会处理错误，这里兜底弹窗提示，避免报错被静默吞掉
         console.error(error);
+        setMessage({ text: `上传失败: ${error?.message || error}`, type: 'error' });
     } finally {
         setIsUploading(false);
     }

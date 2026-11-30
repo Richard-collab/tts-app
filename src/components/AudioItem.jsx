@@ -11,6 +11,7 @@ import PauseCircleIcon from '@mui/icons-material/PauseCircle';
 import WaveformEditor from './WaveformEditor';
 import RichTextEditor from './RichTextEditor';
 import { ActionTypes, logAction } from '../utils/logger';
+import { isVolcanoVoice } from '../utils/ssmlUtils';
 
 function AudioItem({
   segment,
@@ -124,7 +125,7 @@ function AudioItem({
               size="small"
               variant="contained"
               color={isEditorFocused ? "warning" : "inherit"}
-              disabled={!isEditorFocused || !(voice && (voice.includes('MinMax') || voice.includes('阿里')))}
+              disabled={!isEditorFocused || !(voice && (voice.includes('MinMax') || voice.includes('阿里') || voice.includes('千问') || isVolcanoVoice(voice)))}
               startIcon={<PauseCircleIcon />}
               onMouseDown={(e) => e.preventDefault()} // Prevent focus loss
               onClick={() => {
@@ -185,6 +186,7 @@ function AudioItem({
               setIsEditorFocused(false);
               onUpdate({ text: text });
             }}
+            onPasteImageRejected={() => setMessage({ text: '该编辑器不支持图片，已自动过滤为纯文本', type: 'warning' })}
           />
         </Box>
 

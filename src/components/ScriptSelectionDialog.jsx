@@ -8,6 +8,7 @@ import {
   TextField,
   FormControlLabel,
   Checkbox,
+  Chip,
   CircularProgress,
   List,
   ListItem,
@@ -17,6 +18,7 @@ import {
   Button,
   Typography
 } from '@mui/material';
+import { ALL_SCRIPT_STATUSES, SCRIPT_STATUS_LABELS } from '../utils/baizeApi';
 
 /**
  * Dialog component for searching and selecting a script from the Baize system.
@@ -33,6 +35,8 @@ import {
  * @param {function} props.onSelectScript - Handler for selecting a script
  * @param {boolean} props.syncTextEnabled - Value of the sync text checkbox
  * @param {function} props.onSyncTextChange - Handler for sync text checkbox changes
+ * @param {string[]} props.statusFilter - 当前选中的话术状态列表（六个状态的子集）
+ * @param {function} props.onStatusFilterChange - 状态筛选变化回调，传入新的状态数组
  */
 const ScriptSelectionDialog = ({
   open,
@@ -45,8 +49,18 @@ const ScriptSelectionDialog = ({
   selectedScript,
   onSelectScript,
   syncTextEnabled,
-  onSyncTextChange
+  onSyncTextChange,
+  statusFilter,
+  onStatusFilterChange
 }) => {
+  // 切换某个话术状态的选中状态
+  const handleToggleStatus = (status) => {
+    const next = statusFilter.includes(status)
+      ? statusFilter.filter(s => s !== status)
+      : [...statusFilter, status];
+    onStatusFilterChange(next);
+  };
+
   return (
     <Dialog
       open={open}
@@ -65,6 +79,35 @@ const ScriptSelectionDialog = ({
             onChange={onSearchChange}
             placeholder="输入关键词筛选..."
           />
+          {/* 按六个话术状态筛选拉取范围 */}
+          <Box sx={{ mt: 1.5 }}>
+            <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <Typography variant="caption" color="text.secondary">状态筛选</Typography>
+              <Button
+                size="small"
+                sx={{ minWidth: 0, p: 0, fontSize: '0.75rem' }}
+                onClick={() => onStatusFilterChange([...ALL_SCRIPT_STATUSES])}
+              >
+                全选
+              </Button>
+            </Box>
+            <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.75, mt: 0.5 }}>
+              {ALL_SCRIPT_STATUSES.map(status => {
+                const selected = statusFilter.includes(status);
+                return (
+                  <Chip
+                    key={status}
+                    size="small"
+                    clickable
+                    label={SCRIPT_STATUS_LABELS[status] || status}
+                    color={selected ? 'primary' : 'default'}
+                    variant={selected ? 'filled' : 'outlined'}
+                    onClick={() => handleToggleStatus(status)}
+                  />
+                );
+              })}
+            </Box>
+          </Box>
           <FormControlLabel
             control={
               <Checkbox
@@ -79,6 +122,11 @@ const ScriptSelectionDialog = ({
           <Box sx={{ display: 'flex', justifyContent: 'center', p: 4 }}>
             <CircularProgress />
           </Box>
+        ) : statusFilter.length === 0 ? (
+          // 未选择任何状态时提示，避免展示误导性的空列表
+          <Typography sx={{ p: 4, textAlign: 'center', color: 'text.secondary' }}>
+            请至少选择一个话术状态
+          </Typography>
         ) : (
           <List sx={{ pt: 0, maxHeight: '400px', overflow: 'auto' }}>
             {scripts.filter(s => s.scriptName.toLowerCase().includes(searchTerm.toLowerCase())).length > 0 ? (
@@ -103,6 +151,14 @@ const ScriptSelectionDialog = ({
                           primary={script.scriptName}
                           secondary={`ID: ${script.id} | Industry: ${script.primaryIndustry}`}
                         />
+                        {/* 后端若返回话术状态则展示对应中文标签 */}
+                        {script.status && (
+                          <Chip
+                            size="small"
+                            variant="outlined"
+                            label={SCRIPT_STATUS_LABELS[script.status] || script.status}
+                          />
+                        )}
                       </ListItemButton>
                     </ListItem>
                     <Divider />

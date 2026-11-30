@@ -1,4 +1,4 @@
-import { useState, useRef, useCallback } from 'react';
+import { useState, useRef, useCallback, useEffect } from 'react';
 import {
   MenuItem, Container, Paper, Typography, Box, Grid,
   Tabs, Tab, TextField, Button, LinearProgress, Alert,
@@ -18,17 +18,18 @@ import LoginIcon from '@mui/icons-material/Login';
 import LogoutIcon from '@mui/icons-material/Logout';
 import CloudUploadIcon from '@mui/icons-material/CloudUpload';
 import ScienceIcon from '@mui/icons-material/Science';
-import HelpIcon from '@mui/icons-material/Help';
+import HistoryIcon from '@mui/icons-material/History';
 import DeleteIcon from '@mui/icons-material/Delete';
 import PlayArrowIcon from '@mui/icons-material/PlayArrow';
 import PersonIcon from '@mui/icons-material/Person';
 import KeyboardArrowLeftIcon from '@mui/icons-material/KeyboardArrowLeft';
 import KeyboardArrowRightIcon from '@mui/icons-material/KeyboardArrowRight';
+import FindReplaceIcon from '@mui/icons-material/FindReplace';
 import * as XLSX from 'xlsx';
 import JSZip from 'jszip';
 import { saveAs } from 'file-saver';
 import AudioGroup from '../components/AudioGroup';
-import { fetchScripts, fetchScriptCorpus, uploadAudio, updateScriptText, lockScript, unlockScript, fetchRemoteAudio } from '../utils/baizeApi';
+import { fetchScripts, fetchScriptCorpus, uploadAudio, updateScriptText, lockScript, unlockScript, fetchRemoteAudio, verifyAudio, ALL_SCRIPT_STATUSES } from '../utils/baizeApi';
 import { bufferToWave, mergeAudioSegments } from '../utils/audioUtils';
 import { splitTextIntoSentences } from '../utils/textUtils';
 import { logAction, ActionTypes } from '../utils/logger';
@@ -39,10 +40,16 @@ import CorpusSelectionDialog from '../components/CorpusSelectionDialog';
 import ScriptSelectionDialog from '../components/ScriptSelectionDialog';
 import UpdateNotificationDialog from '../components/UpdateNotificationDialog';
 import TtsControls from '../components/TtsControls';
-import { contentLeft, contentRight1, contentRight2, contentRight3 } from '../constants/ttsConfig';
+import { contentLeft, contentRight1, contentRight2, contentRight3, voiceOptions as defaultVoiceOptions, fetchVoiceOptions, SYNTHESIZE_URL } from '../constants/ttsConfig';
 import { parseExcelFile, parseTSVContent } from '../utils/fileParser';
 import { fetchWithRetry } from '../utils/networkUtils';
+import { isQwenVoice, buildQwenSsml } from '../utils/ssmlUtils';
 import { findMatchedCorpus, processCorpusData } from '../utils/corpusUtils';
+import ParamDiffDialog from '../components/ParamDiffDialog';
+import ChangelogDialog from '../components/ChangelogDialog';
+import { pushSynthesisRecords, fetchLatestRecordsByScriptName } from '../utils/synthesisRecordApi';
+import { fetchSourceScript } from '../utils/sourceScriptApi';
+import { buildParamDiffs, buildVoiceConsistencyDiffs } from '../utils/paramCompareUtils';
 import '../App.css';
 
 // Concurrency helper
@@ -66,17 +73,23 @@ async function runWithConcurrency(tasks, limit) {
 function TtsEditor() {
   // Form state
   const [voice, setVoice] = useState('');
+  const [voiceOptions, setVoiceOptions] = useState(defaultVoiceOptions);
   const [speed, setSpeed] = useState('1.0');
   const [volume, setVolume] = useState('1.0');
   const [pitch, setPitch] = useState('1.0');
+  const [sampleRate, setSampleRate] = useState('8000');
   const [splitOption, setSplitOption] = useState('no');
   const [tabValue, setTabValue] = useState(0);
   const [textInput, setTextInput] = useState('');
   const [fileName, setFileName] = useState('未选择文件');
+  // Excel/粘贴导入结果：{ count, preview }，用于在导入标签页内直接显示解析反馈
+  const [excelParseInfo, setExcelParseInfo] = useState(null);
   const [openPasteDialog, setOpenPasteDialog] = useState(false);
   const [pasteContent, setPasteContent] = useState('');
   const fileInputRef = useRef(null);
   const excelDataRef = useRef(null);
+  // 标记是否有新导入的 Excel/粘贴数据未消费：新导入应优先于旧音频组
+  const newImportRef = useRef(false);
   const baizeDataRef = useRef(null);
 
   // Baize API State
@@ -84,8 +97,11 @@ function TtsEditor() {
   const [scriptList, setScriptList] = useState([]);
   const [scriptSearch, setScriptSearch] = useState('');
   const [isFetchingScripts, setIsFetchingScripts] = useState(false);
+  // 话术状态筛选：默认全选六个状态，按所选状态向白泽拉取话术列表
+  const [scriptStatusFilter, setScriptStatusFilter] = useState(ALL_SCRIPT_STATUSES);
   const [isUploading, setIsUploading] = useState(false);
-  const [helpDialogOpen, setHelpDialogOpen] = useState(false);
+  // 更新日志弹窗（右下角历史按钮入口）
+  const [changelogOpen, setChangelogOpen] = useState(false);
   const [anchorElUser, setAnchorElUser] = useState(null);
   const [isProgressExpanded, setIsProgressExpanded] = useState(true);
 
@@ -114,16 +130,58 @@ function TtsEditor() {
   const [resultDialogOpen, setResultDialogOpen] = useState(false);
   const [resultDialogMessage, setResultDialogMessage] = useState('');
 
+  // 源话术合成参数差异提示弹窗状态
+  const [paramDiffDialogOpen, setParamDiffDialogOpen] = useState(false);
+  const [paramDiffs, setParamDiffs] = useState([]);
+  // 弹窗文案上下文：源话术参数差异 / 音色一致性 两种提醒共用同一个弹窗组件
+  // logPrefix 用于确认/取消时拼接日志动作名（如 VOICE_CONSISTENCY_CONFIRM），logDetails 为随日志上报的明细
+  const [paramDiffContext, setParamDiffContext] = useState({
+    title: '合成参数差异提示',
+    message: '检测到以下语料和源话术的合成参数存在差异，请注意甄别，无误后再上传。',
+    sourceLabel: '源话术合成参数',
+    currentLabel: '本次合成参数',
+    logPrefix: 'PARAM_DIFF',
+    logDetails: {}
+  });
+  // 差异弹窗确认/取消后待执行的动作：{ onConfirm: 继续上传, onCancel: 清理上传中标记 }
+  const pendingUploadActionRef = useRef(null);
+
   // Progress state
   const [isGenerating, setIsGenerating] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
   const [progress, setProgress] = useState(0);
   const [status, setStatus] = useState('准备生成音频...');
   const [message, setMessage] = useState({ text: '', type: '' });
+
+  // 全局错误捕获：任何未处理的同步/异步报错都统一通过弹窗提示，避免被静默吞掉
+  useEffect(() => {
+    // 同步未捕获错误（如渲染、事件回调中的 throw）；忽略无 message 的资源加载失败（图片/音频 404 等）
+    const handleWindowError = (event) => {
+      if (!event.message) return;
+      setMessage({ text: `页面出错: ${event.message || '未知错误'}`, type: 'error' });
+    };
+    // Promise 未处理的 reject（如遗漏 catch 的接口请求）
+    const handleUnhandledRejection = (event) => {
+      const reason = event.reason;
+      const text = reason instanceof Error ? (reason.message || String(reason)) : String(reason ?? '未知错误');
+      setMessage({ text: `操作失败: ${text}`, type: 'error' });
+    };
+    window.addEventListener('error', handleWindowError);
+    window.addEventListener('unhandledrejection', handleUnhandledRejection);
+    return () => {
+      window.removeEventListener('error', handleWindowError);
+      window.removeEventListener('unhandledrejection', handleUnhandledRejection);
+    };
+  }, []);
   
   // Audio data
   const [audioGroups, setAudioGroups] = useState([]);
   const mergedAudiosRef = useRef({});
+
+  // Batch Replace Dialog State
+  const [replaceDialogOpen, setReplaceDialogOpen] = useState(false);
+  const [replaceFind, setReplaceFind] = useState('');
+  const [replaceWith, setReplaceWith] = useState('');
 
   // Workspace Persistence Hook
   const { workspaceInfo, clearWorkspace } = useWorkspacePersistence({
@@ -136,7 +194,8 @@ function TtsEditor() {
     setTargetScript,
     setTabValue,
     baizeDataRef,
-    excelDataRef
+    excelDataRef,
+    setMessage // 工作区恢复/清空失败时弹窗提示
   });
 
   // Baize Auth Hook
@@ -161,6 +220,52 @@ function TtsEditor() {
     updateInfo
   } = useUpdateNotification();
 
+  // Load voice options from the remote API on mount
+  useEffect(() => {
+    let cancelled = false;
+    fetchVoiceOptions().then(options => {
+      if (!cancelled) {
+        setVoiceOptions(options);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // 按所选状态拉取话术列表并更新弹窗数据；onError 用于调用方自定义失败处理（如清除上传中标记）
+  const loadScriptsForDialog = useCallback(async (statuses, { onError } = {}) => {
+    setIsFetchingScripts(true);
+    try {
+        const res = await fetchScripts(token, statuses);
+        if (res.code === "2000" && Array.isArray(res.data)) {
+            setScriptList(res.data);
+        } else {
+            throw new Error(res.msg || "获取话术列表失败");
+        }
+    } catch (error) {
+        if (onError) {
+            onError(error);
+        } else {
+            setMessage({ text: `获取话术列表失败: ${error.message}`, type: 'error' });
+        }
+    } finally {
+        setIsFetchingScripts(false);
+    }
+  }, [token]);
+
+  // 状态筛选防抖定时器：连续点击多个状态 chip 时合并为一次拉取
+  const statusFetchTimerRef = useRef(null);
+
+  // 话术状态筛选变化：更新选中状态，并防抖后按新状态重新拉取话术列表
+  const handleScriptStatusFilterChange = (statuses) => {
+    setScriptStatusFilter(statuses);
+    clearTimeout(statusFetchTimerRef.current);
+    statusFetchTimerRef.current = setTimeout(() => {
+        loadScriptsForDialog(statuses);
+    }, 300);
+  };
+
   // Handler for linking script without importing content (context only)
   const handleLinkScript = useCallback(() => {
        if (!token) {
@@ -174,17 +279,8 @@ function TtsEditor() {
 
       setScriptSearch('');
       setScriptDialogOpen(true);
-      setIsFetchingScripts(true);
-      fetchScripts(token).then(res => {
-          if (res.code === "2000" && Array.isArray(res.data)) {
-            setScriptList(res.data);
-          } else {
-              // error handled in fetch or silenced
-          }
-      }).finally(() => {
-          setIsFetchingScripts(false);
-      });
-  }, [token, targetScript, handleLoginOpen]);
+      loadScriptsForDialog(scriptStatusFilter);
+  }, [token, targetScript, handleLoginOpen, loadScriptsForDialog, scriptStatusFilter]);
 
   // Logout wrapper to close menu
   const handleLogoutWrapper = () => {
@@ -222,19 +318,7 @@ function TtsEditor() {
 
       setScriptSearch('');
       setScriptDialogOpen(true);
-      setIsFetchingScripts(true);
-      try {
-          const res = await fetchScripts(token);
-          if (res.code === "2000" && Array.isArray(res.data)) {
-            setScriptList(res.data);
-          } else {
-            throw new Error(res.msg || "获取话术列表失败");
-          }
-      } catch (error) {
-          setMessage({ text: `获取话术列表失败: ${error.message}`, type: 'error' });
-      } finally {
-          setIsFetchingScripts(false);
-      }
+      await loadScriptsForDialog(scriptStatusFilter);
   };
 
   // Helper logic extracted from old handleScriptSelect, now used by Confirm
@@ -402,8 +486,115 @@ function TtsEditor() {
       setMessage({ text: `话术已加载 ${selectedItems.length} 条 (含音频预览)`, type: 'success' });
   };
 
+  // 上传前与源话术比对合成参数：
+  // 返回 true 表示直接继续上传；返回 false 表示已弹出差异提示，等待用户在弹窗中确认/取消
+  // （确认后执行 onConfirm 继续上传，取消执行 onCancel 清理状态）。
+  // 放行条件：无目标话术 / 话术无源话术（含接口未就绪）/ 源话术未被日志记录 / 无参数差异；
+  // 校验过程出错一律放行，不阻塞上传。
+  const checkParamDiffBeforeUpload = useCallback(async (activeScript, groupsToCheck, onConfirm, onCancel) => {
+      try {
+          if (!activeScript) return true;
+          // 溯源表只记录话术名称，按名称查源话术、再按名称查源话术的合成参数日志
+          const sourceScript = await fetchSourceScript(activeScript.scriptName);
+          if (!sourceScript) return true;
+          const sourceRecords = await fetchLatestRecordsByScriptName(sourceScript.scriptName);
+          const diffs = buildParamDiffs(groupsToCheck, sourceRecords);
+          if (diffs.length === 0) return true;
+          // 随日志上报的明细：目标话术、源话术、差异语料数及逐项差异
+          const logDetails = {
+              scriptId: activeScript.id,
+              scriptName: activeScript.scriptName,
+              sourceScriptName: sourceScript.scriptName,
+              diffCount: diffs.length,
+              diffs
+          };
+          setParamDiffContext({
+              title: '合成参数差异提示',
+              message: '检测到以下语料和源话术的合成参数存在差异，请注意甄别，无误后再上传。',
+              sourceLabel: '源话术合成参数',
+              currentLabel: '本次合成参数',
+              logPrefix: 'PARAM_DIFF',
+              logDetails
+          });
+          // 上报「源话术参数差异」提醒触发日志，便于追溯谁被提醒过
+          logAction(ActionTypes.PARAM_DIFF_WARN, logDetails, 'warning');
+          setParamDiffs(diffs);
+          pendingUploadActionRef.current = { onConfirm, onCancel };
+          setParamDiffDialogOpen(true);
+          return false;
+      } catch (e) {
+          console.warn('源话术合成参数比对失败，跳过校验:', e);
+          return true;
+      }
+  }, []);
+
+  // 上传前检查同一话术的音色一致性：
+  // 基准音色优先取该话术「上传日志」中出现最多的音色；无历史日志时取本批次中出现最多的音色。
+  // 本次待上传语料的音色与基准不同则弹窗提醒。出错一律放行，不阻塞上传。
+  const checkVoiceConsistencyBeforeUpload = useCallback(async (activeScript, groupsToCheck, onConfirm, onCancel) => {
+      try {
+          if (!activeScript) return true;
+          // 该话术自身的历史上传日志（按语料取最新一条）
+          const ownRecords = await fetchLatestRecordsByScriptName(activeScript.scriptName);
+          const { diffs, baseVoice, baseFromHistory } = buildVoiceConsistencyDiffs(groupsToCheck, ownRecords);
+          if (diffs.length === 0) return true;
+          // 随日志上报的明细：目标话术、基准音色及其来源（上传日志/本批次）、差异语料数及逐项差异
+          const logDetails = {
+              scriptId: activeScript.id,
+              scriptName: activeScript.scriptName,
+              baseVoice,
+              baseFromHistory,
+              diffCount: diffs.length,
+              diffs
+          };
+          setParamDiffContext({
+              title: '音色一致性提示',
+              message: baseFromHistory
+                  ? '检测到本次上传的音色与该话术上传日志中的音色不同，请注意甄别，无误后再上传。'
+                  : '检测到本批次语料的音色不一致（存在多种音色），请注意甄别，无误后再上传。',
+              sourceLabel: baseFromHistory ? '上传日志中的音色' : '本批次多数语料的音色',
+              currentLabel: '本次音色',
+              logPrefix: 'VOICE_CONSISTENCY',
+              logDetails
+          });
+          // 上报「音色一致性」提醒触发日志，便于追溯谁被提醒过
+          logAction(ActionTypes.VOICE_CONSISTENCY_WARN, logDetails, 'warning');
+          setParamDiffs(diffs);
+          pendingUploadActionRef.current = { onConfirm, onCancel };
+          setParamDiffDialogOpen(true);
+          return false;
+      } catch (e) {
+          console.warn('音色一致性检查失败，跳过校验:', e);
+          return true;
+      }
+  }, []);
+
+  // 差异弹窗「无误，继续上传」：执行暂存的继续动作
+  const handleParamDiffConfirm = () => {
+      setParamDiffDialogOpen(false);
+      // 上报用户在提醒弹窗中选择了「继续上传」（音色一致性 / 参数差异 按 logPrefix 区分）
+      if (paramDiffContext?.logPrefix) {
+          logAction(ActionTypes[`${paramDiffContext.logPrefix}_CONFIRM`], paramDiffContext.logDetails || {}, 'info');
+      }
+      const action = pendingUploadActionRef.current;
+      pendingUploadActionRef.current = null;
+      if (action?.onConfirm) action.onConfirm();
+  };
+
+  // 差异弹窗「取消」：执行暂存的取消动作（如清理上传中标记）
+  const handleParamDiffCancel = () => {
+      setParamDiffDialogOpen(false);
+      // 上报用户在提醒弹窗中选择了「取消上传」
+      if (paramDiffContext?.logPrefix) {
+          logAction(ActionTypes[`${paramDiffContext.logPrefix}_CANCEL`], paramDiffContext.logDetails || {}, 'info');
+      }
+      const action = pendingUploadActionRef.current;
+      pendingUploadActionRef.current = null;
+      if (action?.onCancel) action.onCancel();
+  };
+
   // Core Logic for Single Upload (Extracted)
-  const executeSingleUpload = useCallback(async (groupIndex, activeScript, activeCorpusList) => {
+  const executeSingleUpload = useCallback(async (groupIndex, activeScript, activeCorpusList, { skipParamCheck = false, skipVoiceCheck = false } = {}) => {
       const group = audioGroups[groupIndex];
       if (!group) {
           setUploadingGroupIndices(prev => {
@@ -412,6 +603,35 @@ function TtsEditor() {
               return newSet;
           });
           return;
+      }
+
+      const clearUploadingFlag = () => setUploadingGroupIndices(prev => {
+          const newSet = new Set(prev);
+          newSet.delete(groupIndex);
+          return newSet;
+      });
+
+      // 第一道检查：同一话术音色一致性（与上传日志/本批次多数音色比对）；
+      // 确认后带 skipVoiceCheck 重新进入，继续走源话术参数比对
+      if (!skipVoiceCheck) {
+          const shouldProceed = await checkVoiceConsistencyBeforeUpload(
+              activeScript,
+              [group],
+              () => executeSingleUpload(groupIndex, activeScript, activeCorpusList, { skipVoiceCheck: true }),
+              clearUploadingFlag
+          );
+          if (!shouldProceed) return;
+      }
+
+      // 第二道检查：上传前与源话术比对合成参数；有差异时弹窗，用户确认后带两个 skip 重新进入本函数
+      if (!skipParamCheck) {
+          const shouldProceed = await checkParamDiffBeforeUpload(
+              activeScript,
+              [group],
+              () => executeSingleUpload(groupIndex, activeScript, activeCorpusList, { skipParamCheck: true, skipVoiceCheck: true }),
+              clearUploadingFlag
+          );
+          if (!shouldProceed) return;
       }
 
       // Find matching corpus in target script
@@ -471,8 +691,23 @@ function TtsEditor() {
           for (const target of targets) {
               const contentId = target.id;
               // Use specific corpus name if available, otherwise fallback to group index (which might be aggregated)
-              const specificName = target.originalData?.contentName || group.index;
-              const filename = `${specificName}.wav`;
+              // Handle potential property variations or missing data
+              const originalData = target.originalData || {};
+              let specificName = originalData.contentName || originalData.content_name || originalData.name;
+
+              if (!specificName) {
+                  console.warn('ContentName missing for target', target.id, target, 'falling back to group index');
+                  // If group index contains '&' it might be an aggregated name like "A&B", which is bad for a single file upload
+                  // But we don't have a better name.
+                  specificName = group.index;
+              }
+
+              // Sanitize filename: replace invalid chars for safety, though we keep it simple
+              // Ensure it ends with .wav
+              const baseName = specificName.replace(/[<>:"/\\|?*]/g, '_');
+              const filename = baseName.toLowerCase().endsWith('.wav') ? baseName : `${baseName}.wav`;
+
+              console.log(`Uploading target ${target.id} with filename: ${filename}`);
 
               try {
                   const res = await uploadAudio(token, contentId, mergedBlob, filename);
@@ -481,6 +716,11 @@ function TtsEditor() {
                       if (isTextChanged && syncTextEnabled) {
                           const corpusId = target.corpusId;
                           await updateScriptText(token, contentId, corpusId, activeScript.id, currentFullText);
+                      }
+                      try {
+                          await verifyAudio(token, contentId);
+                      } catch (verifyError) {
+                          console.error(`Verify audio failed for contentId ${contentId}`, verifyError);
                       }
                       successCount++;
                   } else if (res && (res.code === "666" || (res.msg && res.msg.includes('锁定')))) {
@@ -516,6 +756,16 @@ function TtsEditor() {
                   targets: targets.length
               }, 'success');
 
+              // 上传成功后记录合成参数日志（仅记录通过合成接口合成的语料，即有参数快照的组）
+              if (group.synthParams) {
+                  pushSynthesisRecords([{
+                      scriptId: activeScript.id,
+                      scriptName: activeScript.scriptName,
+                      corpusName: group.index,
+                      params: group.synthParams
+                  }]);
+              }
+
               setMessage({ text: `上传成功: ${group.index} (同步 ${targets.length} 个目标)`, type: 'success' });
           } else {
               const msg = locked ? '部分或全部语料被锁定' : '上传存在失败';
@@ -543,10 +793,18 @@ function TtsEditor() {
               console.error("Lock failed", e);
           }
       }
-  }, [audioGroups, token, syncTextEnabled]);
+  }, [audioGroups, token, syncTextEnabled, checkParamDiffBeforeUpload, checkVoiceConsistencyBeforeUpload]);
 
   // Single Group Upload Handler (UI Entry Point)
   const handleSingleGroupUpload = useCallback(async (groupIndex) => {
+    if (!window.confirm('请确认是否已在白泽系统中保存画布？未保存可能导致数据丢失。')) {
+        return;
+    }
+
+    if (!window.confirm('通过音频合成工具上传的音频，白泽系统内将不再要求验听，请确保上传正确。是否继续上传？')) {
+        return;
+    }
+
     if (!token) {
         setMessage({ text: '请先登录', type: 'error' });
         handleLoginOpen();
@@ -569,33 +827,33 @@ function TtsEditor() {
         // Open Dialog
         setScriptSearch('');
         setScriptDialogOpen(true);
-        setIsFetchingScripts(true);
-        try {
-            const res = await fetchScripts(token);
-            if (res.code === "2000" && Array.isArray(res.data)) {
-              setScriptList(res.data);
-            } else {
-              // Fail silently or show error
+        // 拉取失败时清除该组的上传中标记，避免界面卡在“上传中”状态
+        await loadScriptsForDialog(scriptStatusFilter, {
+            onError: () => {
+                setUploadingGroupIndices(prev => {
+                    const newSet = new Set(prev);
+                    newSet.delete(groupIndex);
+                    return newSet;
+                });
             }
-        } catch {
-            // If fetch fails, we need to clear the uploading state because the dialog might not open or work
-             setUploadingGroupIndices(prev => {
-                const newSet = new Set(prev);
-                newSet.delete(groupIndex);
-                return newSet;
-            });
-        } finally {
-            setIsFetchingScripts(false);
-        }
+        });
         return;
     }
 
     // If confirmed, proceed immediately using current targetScript and list
     executeSingleUpload(groupIndex, targetScript, targetScriptCorpusList);
 
-  }, [token, targetScript, hasConfirmedSingleUploadScript, targetScriptCorpusList, executeSingleUpload]);
+  }, [token, targetScript, hasConfirmedSingleUploadScript, targetScriptCorpusList, executeSingleUpload, loadScriptsForDialog, scriptStatusFilter]);
 
   const handleBatchUploadClick = async () => {
+    if (!window.confirm('请确认是否已在白泽系统中保存画布？未保存可能导致数据丢失。')) {
+        return;
+    }
+
+    if (!window.confirm('通过音频合成工具上传的音频，白泽系统内将不再要求验听，请确保上传正确。是否继续上传？')) {
+        return;
+    }
+
     if (!token) {
         setMessage({ text: '请先登录', type: 'error' });
         handleLoginOpen();
@@ -612,26 +870,16 @@ function TtsEditor() {
     // Always open dialog
     setScriptSearch('');
     setScriptDialogOpen(true);
-    setIsFetchingScripts(true);
-    try {
-        const res = await fetchScripts(token);
-        if (res.code === "2000" && Array.isArray(res.data)) {
-          setScriptList(res.data);
-        } else {
-          throw new Error(res.msg || "获取话术列表失败");
-        }
-    } catch (error) {
-        setMessage({ text: `获取话术列表失败: ${error.message}`, type: 'error' });
-    } finally {
-        setIsFetchingScripts(false);
-    }
+    await loadScriptsForDialog(scriptStatusFilter);
   };
 
   // Core Batch Upload Logic (separated from UI handler)
-  const executeBatchUpload = async (activeScript, activeCorpusList) => {
+  const executeBatchUpload = async (activeScript, activeCorpusList, { skipParamCheck = false, skipVoiceCheck = false } = {}) => {
     let successCount = 0;
     let failCount = 0;
     let lockedErrorOccurred = false;
+    // 收集本次批量上传成功的语料合成参数记录，循环结束后一次性写入日志接口
+    const synthesisLogRecords = [];
 
     const groupsToUpload = [];
     const skippedGroups = [];
@@ -653,6 +901,29 @@ function TtsEditor() {
     if (groupsToUpload.length === 0) {
          setMessage({ text: '没有与目标话术匹配的语料可上传 (请检查语料名称)', type: 'error' });
          return;
+    }
+
+    // 第一道检查：同一话术音色一致性（与上传日志/本批次多数音色比对）；
+    // 确认后带 skipVoiceCheck 重新进入，继续走源话术参数比对
+    if (!skipVoiceCheck) {
+        const shouldProceed = await checkVoiceConsistencyBeforeUpload(
+            activeScript,
+            groupsToUpload.map(item => item.group),
+            () => executeBatchUpload(activeScript, activeCorpusList, { skipVoiceCheck: true }),
+            null // 批量上传此时尚未标记任何状态，取消无需清理
+        );
+        if (!shouldProceed) return;
+    }
+
+    // 第二道检查：上传前与源话术比对合成参数；有差异时弹窗，用户确认后带两个 skip 重新进入本函数
+    if (!skipParamCheck) {
+        const shouldProceed = await checkParamDiffBeforeUpload(
+            activeScript,
+            groupsToUpload.map(item => item.group),
+            () => executeBatchUpload(activeScript, activeCorpusList, { skipParamCheck: true, skipVoiceCheck: true }),
+            null // 批量上传此时尚未标记任何状态，取消无需清理
+        );
+        if (!shouldProceed) return;
     }
 
     if (skippedGroups.length > 0) {
@@ -712,8 +983,16 @@ function TtsEditor() {
                 const contentId = target.id;
                 try {
                     // Use specific corpus name if available, otherwise fallback to group index
-                    const specificName = target.originalData?.contentName || group.index;
-                    const filename = `${specificName}.wav`;
+                    const originalData = target.originalData || {};
+                    let specificName = originalData.contentName || originalData.content_name || originalData.name;
+
+                    if (!specificName) {
+                         console.warn('ContentName missing for target', target.id, target, 'falling back to group index');
+                         specificName = group.index;
+                    }
+
+                    const baseName = specificName.replace(/[<>:"/\\|?*]/g, '_');
+                    const filename = baseName.toLowerCase().endsWith('.wav') ? baseName : `${baseName}.wav`;
                     const res = await uploadAudio(token, contentId, mergedBlob, filename);
 
                     if (res && (res.code === "666" || (res.msg && res.msg.includes('锁定')))) {
@@ -723,6 +1002,11 @@ function TtsEditor() {
                         if (isTextChanged && syncTextEnabled) {
                             const corpusId = target.corpusId;
                             await updateScriptText(token, contentId, corpusId, activeScript.id, currentFullText);
+                        }
+                        try {
+                            await verifyAudio(token, contentId);
+                        } catch (verifyError) {
+                            console.error(`Verify audio failed for contentId ${contentId}`, verifyError);
                         }
                         groupSuccess++;
                     } else {
@@ -754,10 +1038,22 @@ function TtsEditor() {
                     });
                 });
                 successCount++; // Count group success
+                // 仅记录通过合成接口合成的语料（有参数快照的组）
+                if (group.synthParams) {
+                    synthesisLogRecords.push({
+                        scriptId: activeScript.id,
+                        scriptName: activeScript.scriptName,
+                        corpusName: group.index,
+                        params: group.synthParams
+                    });
+                }
             } else {
                 failCount++;
             }
         }
+
+        // 批量上传完成后，一次性追加所有成功语料的合成参数日志（fire-and-forget）
+        pushSynthesisRecords(synthesisLogRecords);
 
         if (lockedErrorOccurred) {
             setResultDialogOpen(true);
@@ -797,16 +1093,23 @@ function TtsEditor() {
   };
 
   // Generate single audio
-  const generateSingleAudio = useCallback(async (text, voiceVal, speedVal, volumeVal, pitchVal) => {
-    const response = await fetchWithRetry('/synthesize', {
+  // For Qwen (千问) voices the text is wrapped in SSML (<speak rate pitch volume>)
+  // per the Alibaba Cloud Model Studio SSML spec and sent to the backend in `text`;
+  // sample_rate stays a request parameter (SSML has no sample-rate attribute).
+  const generateSingleAudio = useCallback(async (text, voiceVal, speedVal, volumeVal, pitchVal, sampleRateVal) => {
+    const requestText = isQwenVoice(voiceVal)
+      ? buildQwenSsml(text, { speed: speedVal, volume: volumeVal, pitch: pitchVal })
+      : text;
+    const response = await fetchWithRetry(SYNTHESIZE_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        text,
+        text: requestText,
         spk_name: voiceVal,
         speed: speedVal,
         volume: volumeVal,
-        pitch: pitchVal
+        pitch: pitchVal,
+        sample_rate: Number(sampleRateVal)
       })
     }, 3, 1000);
     return await response.blob();
@@ -820,13 +1123,22 @@ function TtsEditor() {
       try {
         const data = await parseExcelFile(file);
         excelDataRef.current = data;
+        newImportRef.current = true;
+        setExcelParseInfo({ count: data.length, preview: data.slice(0, 5) });
+        logAction(ActionTypes.IMPORT_EXCEL, { count: data.length, fileName: file.name }, 'success');
+        setMessage({ text: `成功解析 ${data.length} 条数据，点击"开始逐个合成音频"生成`, type: 'success' });
       } catch (error) {
+        logAction(ActionTypes.IMPORT_EXCEL, { error: error.message, fileName: file.name }, 'error');
         setMessage({ text: error.message, type: 'error' });
         excelDataRef.current = null;
+        newImportRef.current = false;
+        setExcelParseInfo(null);
       }
     } else {
       setFileName('未选择文件');
       excelDataRef.current = null;
+      newImportRef.current = false;
+      setExcelParseInfo(null);
     }
   };
 
@@ -843,6 +1155,8 @@ function TtsEditor() {
       const validData = parseTSVContent(pasteContent);
 
       excelDataRef.current = validData;
+      newImportRef.current = true;
+      setExcelParseInfo({ count: validData.length, preview: validData.slice(0, 5) });
       setFileName('已从剪贴板导入数据');
 
       logAction(ActionTypes.IMPORT_PASTE, { count: validData.length }, 'success');
@@ -873,8 +1187,51 @@ function TtsEditor() {
       return;
     }
 
+    // 新增逻辑：文本输入区有文本且工作区非空时，
+    // 先提示用户确认，确认后清空工作区，改用文本输入区的内容进行合成
+    let forcedTextData = null;
+    if (audioGroups.length > 0 && textInput.trim()) {
+      // 弹出确认提示，明确告知用户工作区将被清空
+      const confirmed = window.confirm(
+        '检测到文本输入区已有内容，且当前工作区非空。\n点击"确定"将清空当前工作区，并合成文本输入区的内容；点击"取消"则中止本次合成。'
+      );
+      if (!confirmed) {
+        // 用户取消：保留工作区，不执行合成
+        return;
+      }
+      // 先将文本输入区的内容解析出来（清空工作区时文本框会被重置，需提前保存）
+      const lines = textInput.trim().split('\n').filter(line => line.trim() !== '');
+      if (lines.length === 0) {
+        setMessage({ text: '没有有效的文本行', type: 'error' });
+        return;
+      }
+      forcedTextData = lines.map((line, index) => ({ index: index + 1, text: line }));
+      // 清空工作区（含 IndexedDB 中已保存的数据及文本输入框）
+      await clearWorkspace();
+      logAction(ActionTypes.CLEAR_WORKSPACE, '合成前因文本输入区有内容而清空工作区', 'success');
+    }
+
     let data = [];
-    if (tabValue === 2) { // Text tab
+    if (forcedTextData) {
+      // 用户已确认清空工作区：优先使用文本输入区的内容进行合成
+      data = forcedTextData;
+    } else if (tabValue === 1 && newImportRef.current && excelDataRef.current) {
+      // 新导入的 Excel/粘贴数据优先于旧音频组（导入是用户的明确意图），
+      // 消费后清除标记，后续再点生成则回到保留组内编辑的旧逻辑
+      data = excelDataRef.current;
+      newImportRef.current = false;
+    } else if (audioGroups.length > 0) {
+      // 已有音频组时，以组内当前内容为准（保留用户在音频组中做过的文本修改），
+      // 并保留现有片段结构，避免按导入内容重新切分导致修改丢失
+      data = audioGroups
+        .filter(group => group.segments && group.segments.length > 0)
+        .map((group, i) => ({
+          index: group.index ?? i + 1,
+          text: group.segments.map(s => s.text).join('') || group.text || '',
+          baizeData: group.baizeData, // Preserve Baize metadata if present
+          existingSegments: group.segments.map(s => s.text)
+        }));
+    } else if (tabValue === 2) { // Text tab
       const text = textInput.trim();
       if (!text) {
         setMessage({ text: '请输入文本', type: 'error' });
@@ -923,7 +1280,9 @@ function TtsEditor() {
 
         // 1. Prepare structure
         data.forEach(item => {
-           const segments = shouldSplit ? splitTextIntoSentences(item.text) : [item.text];
+           const segments = item.existingSegments && item.existingSegments.length
+             ? item.existingSegments
+             : (shouldSplit ? splitTextIntoSentences(item.text) : [item.text]);
            totalSegments += segments.length;
 
            initialGroups.push({
@@ -932,6 +1291,8 @@ function TtsEditor() {
              baizeData: item.baizeData, // Preserve Baize metadata if present
              checked: true,
              isUploaded: false,
+             // 本次合成参数快照：上传时写入日志接口、与源话术比对
+             synthParams: { voice, speed, volume, pitch, sampleRate },
              segments: segments.map(segText => ({
                text: segText,
                loading: true, // Mark as loading
@@ -951,7 +1312,7 @@ function TtsEditor() {
             group.segments.forEach((segment, sIdx) => {
                 tasks.push(async () => {
                     try {
-                        const blob = await generateSingleAudio(segment.text, voice, speed, volume, pitch);
+                        const blob = await generateSingleAudio(segment.text, voice, speed, volume, pitch, sampleRate);
                         const url = URL.createObjectURL(blob);
 
                         // Update state
@@ -996,7 +1357,9 @@ function TtsEditor() {
         // Existing Sequential Logic
         let totalSegments = 0;
         data.forEach(item => {
-          const segments = shouldSplit ? splitTextIntoSentences(item.text) : [item.text];
+          const segments = item.existingSegments && item.existingSegments.length
+            ? item.existingSegments
+            : (shouldSplit ? splitTextIntoSentences(item.text) : [item.text]);
           totalSegments += segments.length;
         });
 
@@ -1005,7 +1368,9 @@ function TtsEditor() {
 
         for (let groupIndex = 0; groupIndex < data.length; groupIndex++) {
             const item = data[groupIndex];
-            const segments = shouldSplit ? splitTextIntoSentences(item.text) : [item.text];
+            const segments = item.existingSegments && item.existingSegments.length
+              ? item.existingSegments
+              : (shouldSplit ? splitTextIntoSentences(item.text) : [item.text]);
 
             const audioGroup = {
               index: item.index,
@@ -1013,7 +1378,9 @@ function TtsEditor() {
               segments: [],
               baizeData: item.baizeData, // Preserve Baize metadata if present
               checked: true, // Default to checked
-              isUploaded: false // Track upload status
+              isUploaded: false, // Track upload status
+              // 本次合成参数快照：上传时写入日志接口、与源话术比对
+              synthParams: { voice, speed, volume, pitch, sampleRate }
             };
 
             for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex++) {
@@ -1023,7 +1390,7 @@ function TtsEditor() {
               setProgress(percent);
 
               try {
-                const blob = await generateSingleAudio(segmentText, voice, speed, volume, pitch);
+                const blob = await generateSingleAudio(segmentText, voice, speed, volume, pitch, sampleRate);
                 const audioUrl = URL.createObjectURL(blob);
                 audioGroup.segments.push({
                   text: segmentText,
@@ -1238,10 +1605,58 @@ function TtsEditor() {
       });
   }, []);
 
+  // Count literal occurrences of `find` in `text` (plain text, not regex)
+  const countOccurrences = (text, find) => (text ? text.split(find).length - 1 : 0);
+
+  // Live preview of how many places will be replaced
+  const replacePreviewCount = replaceFind
+    ? audioGroups.reduce((sum, group) =>
+        sum + group.segments.reduce((s, seg) => s + countOccurrences(seg.text, replaceFind), 0)
+            + countOccurrences(group.text, replaceFind), 0)
+    : 0;
+
+  // Batch replace text across all groups in the workspace
+  const handleBatchReplace = useCallback(() => {
+    const find = replaceFind;
+    if (!find) {
+      setMessage({ text: '请输入要查找的内容', type: 'error' });
+      return;
+    }
+
+    let totalReplaced = 0;
+    const updated = audioGroups.map(group => {
+      const newSegments = group.segments.map(seg => {
+        const count = countOccurrences(seg.text, find);
+        if (count === 0) return seg;
+        totalReplaced += count;
+        return { ...seg, text: seg.text.split(find).join(replaceWith) };
+      });
+      const newGroupText = countOccurrences(group.text, find) > 0
+        ? group.text.split(find).join(replaceWith)
+        : group.text;
+      const changed = newSegments.some((s, i) => s !== group.segments[i]) || newGroupText !== group.text;
+      if (!changed) return group;
+      return { ...group, text: newGroupText, segments: newSegments, isUploaded: false };
+    });
+
+    if (totalReplaced === 0) {
+      setMessage({ text: `未找到「${find}」`, type: 'warning' });
+      return;
+    }
+
+    setAudioGroups(updated);
+    // Text no longer matches the existing audio; drop merged cache so
+    // downloads/uploads re-merge, and force re-synthesis by the user
+    mergedAudiosRef.current = {};
+    logAction(ActionTypes.BATCH_REPLACE, { find, replacement: replaceWith, count: totalReplaced }, 'success');
+    setMessage({ text: `已替换 ${totalReplaced} 处文本，现有音频与新文本不一致，请重新合成`, type: 'success' });
+    setReplaceDialogOpen(false);
+  }, [audioGroups, replaceFind, replaceWith]);
+
   // Regenerate segment
   const handleRegenerateSegment = useCallback(async (groupIndex, segmentIndex, newText) => {
     try {
-      const blob = await generateSingleAudio(newText, voice, speed, volume, pitch);
+      const blob = await generateSingleAudio(newText, voice, speed, volume, pitch, sampleRate);
       const audioUrl = URL.createObjectURL(blob);
       handleUpdateSegment(groupIndex, segmentIndex, {
         text: newText,
@@ -1250,6 +1665,10 @@ function TtsEditor() {
         error: undefined,
         played: false
       });
+      // 重新合成后同步刷新该组的合成参数快照为当前全局参数
+      setAudioGroups(prev => prev.map((g, idx) =>
+        idx === groupIndex ? { ...g, synthParams: { voice, speed, volume, pitch, sampleRate } } : g
+      ));
       logAction(ActionTypes.REGENERATE_SEGMENT, { groupIndex, segmentIndex }, 'success');
       setMessage({ text: '音频片段重新生成成功！', type: 'success' });
     } catch (error) {
@@ -1257,7 +1676,8 @@ function TtsEditor() {
       setMessage({ text: `重新生成音频失败: ${error.message}`, type: 'error' });
       throw error;
     }
-  }, [voice, speed, volume, pitch, generateSingleAudio, handleUpdateSegment]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- sampleRate is passed to generateSingleAudio and must stay fresh
+  }, [voice, speed, volume, pitch, sampleRate, generateSingleAudio, handleUpdateSegment]);
 
   // Generate test audio for testing
   const handleAddTestData = useCallback(() => {
@@ -1515,10 +1935,13 @@ function TtsEditor() {
                 <TtsControls
                   voice={voice}
                   setVoice={setVoice}
+                  voiceOptions={voiceOptions}
                   speed={speed}
                   setSpeed={setSpeed}
                   volume={volume}
                   setVolume={setVolume}
+                  sampleRate={sampleRate}
+                  setSampleRate={setSampleRate}
                   pitch={pitch}
                   setPitch={setPitch}
                   splitOption={splitOption}
@@ -1607,7 +2030,24 @@ function TtsEditor() {
                             {fileName}
                           </Box>
                         </Box>
-                        
+                        {excelParseInfo && (
+                          <Alert severity="success" sx={{ mt: 1 }}>
+                            <Typography variant="body2" fontWeight={600}>
+                              已解析 {excelParseInfo.count} 条语料，点击"开始逐个合成音频"生成
+                            </Typography>
+                            {excelParseInfo.preview.map((item, i) => (
+                              <Typography key={i} variant="caption" display="block" color="text.secondary" sx={{ mt: 0.5 }}>
+                                {i + 1}. {item.index}：{item.text.length > 40 ? item.text.slice(0, 40) + '…' : item.text}
+                              </Typography>
+                            ))}
+                            {excelParseInfo.count > 5 && (
+                              <Typography variant="caption" display="block" color="text.secondary" sx={{ mt: 0.5 }}>
+                                … 共 {excelParseInfo.count} 条
+                              </Typography>
+                            )}
+                          </Alert>
+                        )}
+
                       </Box>
                     </Box>
                   )}
@@ -1634,7 +2074,7 @@ function TtsEditor() {
                 {/* Global Action Buttons */}
                 <Box sx={{ mb: 3 }}>
                    {/* Row 1: Synthesis Button (Centered) */}
-                   <Box sx={{ display: 'flex', justifyContent: 'center', mb: 2 }}>
+                   <Box sx={{ display: 'flex', justifyContent: 'center', mb: 2, gap: 2, flexWrap: 'wrap' }}>
                      <Button
                       variant="contained"
                       size="medium"
@@ -1650,6 +2090,16 @@ function TtsEditor() {
                       }}
                     >
                       {isGenerating ? '生成中...' : '开始逐个合成音频'}
+                    </Button>
+                    <Button
+                      variant="outlined"
+                      size="medium"
+                      startIcon={<FindReplaceIcon />}
+                      onClick={() => setReplaceDialogOpen(true)}
+                      disabled={audioGroups.length === 0 || isGenerating}
+                      sx={{ borderRadius: '8px' }}
+                    >
+                      批量替换文本
                     </Button>
                    </Box>
 
@@ -1723,10 +2173,33 @@ function TtsEditor() {
                   />
                 </Box>
 
-                {/* Message */}
-                {message.text && (
-                  <Alert 
-                    severity={message.type === 'error' ? 'error' : 'success'} 
+                {/* 错误弹窗：任何 type=error 的报错都用模态弹窗强制提示，防止用户错过 */}
+                <Dialog
+                  open={message.type === 'error' && !!message.text}
+                  onClose={() => setMessage({ text: '', type: '' })}
+                  maxWidth="sm"
+                  fullWidth
+                >
+                  <DialogTitle sx={{ color: 'error.main' }}>
+                    错误提示
+                  </DialogTitle>
+                  <DialogContent>
+                    <Typography>{message.text}</Typography>
+                  </DialogContent>
+                  <DialogActions>
+                    <Button
+                      onClick={() => setMessage({ text: '', type: '' })}
+                      variant="contained"
+                    >
+                      确定
+                    </Button>
+                  </DialogActions>
+                </Dialog>
+
+                {/* Message（仅成功等非错误信息使用内联 Alert） */}
+                {message.text && message.type !== 'error' && (
+                  <Alert
+                    severity={message.type === 'error' ? 'error' : 'success'}
                     sx={{ mb: 2 }}
                     onClose={() => setMessage({ text: '', type: '' })}
                   >
@@ -1760,11 +2233,11 @@ function TtsEditor() {
               </Paper>
             {/* </Grid> */}
 
-             {/* Help FAB */}
+             {/* 更新日志 FAB（原问号帮助按钮替换为更新日志入口） */}
              <Fab
                 color="info"
-                aria-label="help"
-                onClick={() => setHelpDialogOpen(true)}
+                aria-label="changelog"
+                onClick={() => setChangelogOpen(true)}
                 sx={{
                     position: 'fixed',
                     bottom: showProgress ? 300 : 200,
@@ -1779,7 +2252,7 @@ function TtsEditor() {
                     }
                 }}
              >
-                <HelpIcon />
+                <HistoryIcon />
              </Fab>
 
              {/* Test Data FAB */}
@@ -2054,6 +2527,8 @@ function TtsEditor() {
             onSelectScript={handleScriptSelect}
             syncTextEnabled={syncTextEnabled}
             onSyncTextChange={(e) => setSyncTextEnabled(e.target.checked)}
+            statusFilter={scriptStatusFilter}
+            onStatusFilterChange={handleScriptStatusFilterChange}
           />
 
           {/* Result Dialog */}
@@ -2067,6 +2542,18 @@ function TtsEditor() {
             </DialogActions>
           </Dialog>
 
+          {/* 上传前提醒弹窗（源话术参数差异 / 音色一致性 共用） */}
+          <ParamDiffDialog
+            open={paramDiffDialogOpen}
+            diffs={paramDiffs}
+            onConfirm={handleParamDiffConfirm}
+            onCancel={handleParamDiffCancel}
+            title={paramDiffContext.title}
+            message={paramDiffContext.message}
+            sourceLabel={paramDiffContext.sourceLabel}
+            currentLabel={paramDiffContext.currentLabel}
+          />
+
           {/* Corpus Selection Dialog */}
           <CorpusSelectionDialog
             open={corpusDialogOpen}
@@ -2076,62 +2563,8 @@ function TtsEditor() {
             scriptName={tempScript?.scriptName}
           />
 
-          {/* Help Dialog */}
-          <Dialog open={helpDialogOpen} onClose={() => setHelpDialogOpen(false)}>
-            <DialogTitle>功能说明</DialogTitle>
-            <DialogContent>
-                <List>
-                    <ListItem>
-                        <ListItemIcon>
-                            <CloudUploadIcon color="success" />
-                        </ListItemIcon>
-                        <ListItemText
-                            primary="上传音频 (绿色)"
-                            secondary="将合成的音频合并并上传到白泽系统，同时更新话术文本。"
-                        />
-                    </ListItem>
-                    <ListItem>
-                        <ListItemIcon>
-                            <DeleteIcon color="warning" />
-                        </ListItemIcon>
-                        <ListItemText
-                            primary="删除音频组 (黄色)"
-                            secondary="从编辑器中移除当前语料组及其所有片段。"
-                        />
-                    </ListItem>
-                    <ListItem>
-                        <ListItemIcon>
-                            <PlayArrowIcon color="primary" />
-                        </ListItemIcon>
-                        <ListItemText
-                            primary="播放完整音频"
-                            secondary="按顺序播放当前语料组的所有音频片段。"
-                        />
-                    </ListItem>
-                    <ListItem>
-                        <ListItemIcon>
-                            <DownloadIcon color="secondary" />
-                        </ListItemIcon>
-                        <ListItemText
-                            primary="下载完整音频"
-                            secondary="将当前语料组的所有片段合并为一个WAV文件并下载。"
-                        />
-                    </ListItem>
-                    <ListItem>
-                        <ListItemIcon>
-                            <ScienceIcon color="primary" />
-                        </ListItemIcon>
-                        <ListItemText
-                            primary="添加测试数据"
-                            secondary="生成模拟的语料和音频数据，用于测试界面功能。"
-                        />
-                    </ListItem>
-                </List>
-            </DialogContent>
-            <DialogActions>
-                <Button onClick={() => setHelpDialogOpen(false)} autoFocus>关闭</Button>
-            </DialogActions>
-          </Dialog>
+          {/* 更新日志弹窗 */}
+          <ChangelogDialog open={changelogOpen} onClose={() => setChangelogOpen(false)} />
 
           {/* Update Notification Dialog */}
           <UpdateNotificationDialog
@@ -2139,6 +2572,52 @@ function TtsEditor() {
             onClose={handleUpdateDialogClose}
             updateInfo={updateInfo}
           />
+
+          {/* Batch Replace Dialog */}
+          <Dialog
+            open={replaceDialogOpen}
+            onClose={() => setReplaceDialogOpen(false)}
+            maxWidth="sm"
+            fullWidth
+          >
+            <DialogTitle>批量替换文本</DialogTitle>
+            <DialogContent dividers>
+              <TextField
+                autoFocus
+                fullWidth
+                label="查找内容"
+                value={replaceFind}
+                onChange={(e) => setReplaceFind(e.target.value)}
+                sx={{ mb: 2 }}
+              />
+              <TextField
+                fullWidth
+                label="替换为（可为空，即删除查找内容）"
+                value={replaceWith}
+                onChange={(e) => setReplaceWith(e.target.value)}
+              />
+              <Typography variant="body2" color="text.secondary" sx={{ mt: 2 }}>
+                {!replaceFind
+                  ? '请输入要查找的内容'
+                  : replacePreviewCount > 0
+                    ? `将在工作区中找到 ${replacePreviewCount} 处匹配`
+                    : `未找到「${replaceFind}」`}
+              </Typography>
+              <Alert severity="warning" sx={{ mt: 2 }}>
+                替换只会修改文本，现有音频不会变化；替换后请重新合成音频。
+              </Alert>
+            </DialogContent>
+            <DialogActions>
+              <Button onClick={() => setReplaceDialogOpen(false)}>取消</Button>
+              <Button
+                variant="contained"
+                onClick={handleBatchReplace}
+                disabled={!replaceFind || replacePreviewCount === 0}
+              >
+                全部替换
+              </Button>
+            </DialogActions>
+          </Dialog>
       </Container>
   );
 }
